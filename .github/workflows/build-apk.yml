@@ -114,21 +114,34 @@ jobs:
             -alias otlbx > /dev/null
           echo "keystore opens and holds the otlbx alias"
 
-      - name: Give Gradle a heap that fits the runner
+      - name: Size the Gradle heap to the runner, not to the build box
         run: |
           set -euo pipefail
-          # gradle.properties pins -Xmx768m, which is sized for the 2 GB build box
-          # where a larger heap gets the process killed. On a runner with 16 GB
-          # that pin is the reason D8 dies merging dex archives:
+          # gradle.properties pins -Xmx768m, sized for the 2 GB build box where a
+          # larger heap gets the process killed by the kernel. On a runner that
+          # pin is what kills D8 while it merges dex archives:
           #   ERROR: D8: java.lang.OutOfMemoryError: Java heap space
-          #   Caused by: com.android.tools.r8.CompilationFailedException
-          # The file already carries the line twice, so both are replaced and the
-          # last one wins, which is the value Gradle actually reads.
+          #   at D8DexArchiveMerger.mergeDexArchives
+          # A machine setting travelled from one machine into a cloud build. The
+          # heap is now a quarter of this runner's memory, floored at 2 GB and
+          # capped at 6 GB. The file is also left with exactly ONE jvmargs line:
+          # it carried the line twice, and nothing here should depend on which
+          # duplicate a properties loader happens to keep.
           f="mobile/apps/${{ inputs.app }}/android/gradle.properties"
           test -f "$f"
-          sed -i 's|^org\.gradle\.jvmargs=.*|org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g|' "$f"
+          mem_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+          heap_mb=$(( mem_mb / 4 ))
+          if [ "$heap_mb" -gt 6144 ]; then heap_mb=6144; fi
+          if [ "$heap_mb" -lt 2048 ]; then heap_mb=2048; fi
+          echo "runner memory: ${mem_mb} MB -> gradle heap: ${heap_mb} MB"
+          sed -i '/^org\.gradle\.jvmargs=/d' "$f"
+          printf 'org.gradle.jvmargs=-Xmx%sm -XX:MaxMetaspaceSize=1g\n' "$heap_mb" >> "$f"
           echo "--- $f"
-          grep -vE '^#|^$' "$f"
+          grep -n 'org.gradle.jvmargs' "$f"
+          n=$(grep -c '^org\.gradle\.jvmargs=' "$f" || true)
+          [ "$n" = "1" ] || { echo "expected exactly one jvmargs line, found $n"; exit 1; }
+          grep -q "Xmx${heap_mb}m" "$f" || { echo "the jvmargs line does not carry the computed heap"; exit 1; }
+          echo "one jvmargs line, Xmx${heap_mb}m"
 
       - name: Build the release APK
         env:
