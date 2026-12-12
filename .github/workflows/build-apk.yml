@@ -114,6 +114,22 @@ jobs:
             -alias otlbx > /dev/null
           echo "keystore opens and holds the otlbx alias"
 
+      - name: Give Gradle a heap that fits the runner
+        run: |
+          set -euo pipefail
+          # gradle.properties pins -Xmx768m, which is sized for the 2 GB build box
+          # where a larger heap gets the process killed. On a runner with 16 GB
+          # that pin is the reason D8 dies merging dex archives:
+          #   ERROR: D8: java.lang.OutOfMemoryError: Java heap space
+          #   Caused by: com.android.tools.r8.CompilationFailedException
+          # The file already carries the line twice, so both are replaced and the
+          # last one wins, which is the value Gradle actually reads.
+          f="mobile/apps/${{ inputs.app }}/android/gradle.properties"
+          test -f "$f"
+          sed -i 's|^org\.gradle\.jvmargs=.*|org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g|' "$f"
+          echo "--- $f"
+          grep -vE '^#|^$' "$f"
+
       - name: Build the release APK
         env:
           OTLBX_KEYSTORE_FILE: ${{ runner.temp }}/keys/otlbx-release.jks
