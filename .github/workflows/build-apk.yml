@@ -1,0 +1,195 @@
+# Builds a signed release APK on a GitHub runner.
+#
+# This file is the ONLY thing that lives in the public repository. The app code
+# stays in the private repository and is cloned here with a token that is only
+# ever referenced as a secret, so the source is never published.
+#
+# Why a public repository at all: standard runners on a public repository do not
+# consume the account's private-repository minutes, and the private repository
+# currently gets no runner at all (jobs finish in two seconds with zero steps).
+#
+# Trigger: workflow_dispatch only. There is deliberately no pull_request,
+# pull_request_target or push trigger, so nothing a stranger opens on this
+# repository can ever reach the secrets below.
+name: Build signed release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: Which app to build
+        type: choice
+        options: [customer, driver, admin]
+        default: customer
+      ref:
+        description: Branch or tag in the private repository
+        type: string
+        default: merge/p0-into-fix
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the private repository
+        uses: actions/checkout@v4
+        with:
+          repository: elqady98/delivery-marketplace-laravel-ci
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.OTLBX_SRC_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Record what is being built
+        run: |
+          set -euo pipefail
+          echo "commit: $(git rev-parse HEAD)"
+          git log -1 --format='%h %s'
+          echo "pubspec: $(grep '^version:' "mobile/apps/${{ inputs.app }}/pubspec.yaml")"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.1"
+          channel: stable
+          cache: true
+
+      - name: Guard the launch screen against an adaptive icon
+        run: |
+          set -euo pipefail
+          # A <bitmap android:src="@mipmap/..."> cannot inflate an adaptive icon
+          # and the app dies in MainActivity.onCreate. Fail the build, not the app.
+          bad=0
+          for f in mobile/apps/*/android/app/src/main/res/drawable*/launch_background.xml; do
+            if grep -q '<bitmap[^>]*android:src="@mipmap/' "$f"; then
+              echo "adaptive icon behind a <bitmap> in $f"
+              bad=1
+            fi
+          done
+          [ "$bad" = "0" ] || { echo "the launch screen would crash on API 26+"; exit 1; }
+          echo "launch screens are safe"
+
+      - name: Guard every Kotlin file declares its package
+        run: |
+          set -euo pipefail
+          bad=0
+          for f in $(find mobile/apps/*/android/app/src/main/kotlin -name '*.kt'); do
+            if ! awk '{ line=$0; sub(/^[ \t]+/,"",line); if (line=="" || line ~ /^\/\// || line ~ /^\/\*/ || line ~ /^\*/) next; if (line ~ /^package[ \t]/) ok=1; exit } END { exit (ok?0:1) }' "$f"; then
+              echo "no package declaration: $f"
+              bad=1
+            fi
+          done
+          [ "$bad" = "0" ] || { echo "a Kotlin file has no package line; its classes are invisible to its siblings"; exit 1; }
+          echo "kotlin packages declared"
+
+      - name: Put the release keystore where Gradle looks for it
+        env:
+          KEYSTORE_B64: ${{ secrets.OTLBX_KEYSTORE_B64 }}
+          OTLBX_KEYSTORE_PASSWORD: ${{ secrets.OTLBX_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64}" ]; then
+            echo "OTLBX_KEYSTORE_B64 is empty: add the base64 of otlbx-release.jks" >&2
+            exit 1
+          fi
+          if [ -z "${OTLBX_KEYSTORE_PASSWORD}" ]; then
+            echo "OTLBX_KEYSTORE_PASSWORD is empty" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/keys"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/keys/otlbx-release.jks"
+          chmod 600 "$RUNNER_TEMP/keys/otlbx-release.jks"
+          # The file must open before a 20-minute build depends on it. Nothing
+          # here prints the keystore or the password.
+          keytool -list \
+            -keystore "$RUNNER_TEMP/keys/otlbx-release.jks" \
+            -storepass:env OTLBX_KEYSTORE_PASSWORD \
+            -alias otlbx > /dev/null
+          echo "keystore opens and holds the otlbx alias"
+
+      - name: Build the release APK
+        env:
+          OTLBX_KEYSTORE_FILE: ${{ runner.temp }}/keys/otlbx-release.jks
+          OTLBX_KEYSTORE_PASSWORD: ${{ secrets.OTLBX_KEYSTORE_PASSWORD }}
+          OTLBX_KEY_ALIAS: otlbx
+          # R8 off: the minified release of the customer app crashed on launch
+          # on a real device while the unminified release of the same code
+          # opened. Turning shrinking back on is a code change, not a flag.
+          OTLBX_NO_SHRINK: "true"
+        run: |
+          set -euo pipefail
+          cd "mobile/apps/${{ inputs.app }}"
+          flutter pub get
+          flutter build apk --release --dart-define=OTLBX_API_BASE=https://otlbx.com
+
+      - name: Inspect the built APK
+        run: |
+          set -euo pipefail
+          app="${{ inputs.app }}"
+          apk="mobile/apps/$app/build/app/outputs/flutter-apk/app-release.apk"
+          test -f "$apk"
+          # `unzip -l | grep -q` exits 141 under `set -o pipefail`; list to a file.
+          unzip -l "$apk" > "$RUNNER_TEMP/contents.txt"
+          DEX=$(awk '/classes.*\.dex/ {s+=$1} END {print s+0}' "$RUNNER_TEMP/contents.txt")
+          echo "total dex bytes: $DEX"
+          [ "$DEX" -gt 2000000 ] || { echo "classes.dex is too small ($DEX bytes): the app code was stripped"; exit 1; }
+          grep -q "lib/arm64-v8a/libapp.so" "$RUNNER_TEMP/contents.txt" || { echo "missing lib/arm64-v8a/libapp.so"; exit 1; }
+          echo "arm64-v8a present"
+          ls -l "$apk"
+
+      - name: Verify the signature and the certificate
+        run: |
+          set -euo pipefail
+          apk="mobile/apps/${{ inputs.app }}/build/app/outputs/flutter-apk/app-release.apk"
+          apksigner="$(ls "$ANDROID_SDK_ROOT"/build-tools/*/apksigner | sort -V | tail -1)"
+          "$apksigner" verify --print-certs "$apk" | tee "$RUNNER_TEMP/certs.txt"
+          # The fingerprint assetlinks.json publishes, lower case, no colons.
+          expected="3a85a76121307b3a3094697a3726b9712b52a6006e006572d9da560d7ce67060"
+          if ! grep -qi "$expected" "$RUNNER_TEMP/certs.txt"; then
+            echo "The APK is signed with the wrong key: expected SHA-256 $expected" >&2
+            exit 1
+          fi
+          echo "Signed with the expected certificate."
+
+      - name: Check the permissions the notifications need
+        run: |
+          set -euo pipefail
+          apk="mobile/apps/${{ inputs.app }}/build/app/outputs/flutter-apk/app-release.apk"
+          aapt="$(ls "$ANDROID_SDK_ROOT"/build-tools/*/aapt2 | sort -V | tail -1)"
+          "$aapt" dump permissions "$apk" | tee "$RUNNER_TEMP/perms.txt"
+          grep -q "POST_NOTIFICATIONS" "$RUNNER_TEMP/perms.txt"
+
+      - name: Name it and hash it
+        id: name
+        run: |
+          set -euo pipefail
+          app="${{ inputs.app }}"
+          apk="mobile/apps/$app/build/app/outputs/flutter-apk/app-release.apk"
+          ver=$(grep '^version:' "mobile/apps/$app/pubspec.yaml" | awk '{print $2}' | tr '+' '-')
+          sha=$(git rev-parse --short HEAD)
+          out="$RUNNER_TEMP/otlbx-$app-$ver-$sha.apk"
+          cp "$apk" "$out"
+          echo "file=$(basename "$out")" >> "$GITHUB_OUTPUT"
+          echo "path=$out" >> "$GITHUB_OUTPUT"
+          sha256sum "$out" | tee "$RUNNER_TEMP/sha256.txt"
+          echo "### $app APK" >> "$GITHUB_STEP_SUMMARY"
+          echo "- file: \`$(basename "$out")\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- sha256: \`$(cut -d' ' -f1 "$RUNNER_TEMP/sha256.txt")\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- commit: \`$(git rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- size: $(du -h "$out" | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.file }}
+          path: ${{ steps.name.outputs.path }}
+          if-no-files-found: error
+          # One day: the artifact of a run on a public repository is reachable
+          # by anyone who can see the run, so it must not sit there.
+          retention-days: 1
