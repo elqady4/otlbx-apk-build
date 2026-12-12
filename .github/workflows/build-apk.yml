@@ -156,7 +156,14 @@ jobs:
           set -euo pipefail
           cd "mobile/apps/${{ inputs.app }}"
           flutter pub get
-          flutter build apk --release --dart-define=OTLBX_API_BASE=https://otlbx.com
+          # The sha the app is built from goes into the binary: a version
+          # number repeats across commits, so it cannot answer "is this the
+          # build I just made?" on its own.
+          SHA=$(git rev-parse HEAD)
+          echo "building $SHA"
+          flutter build apk --release \
+            --dart-define=OTLBX_API_BASE=https://otlbx.com \
+            --dart-define=OTLBX_GIT_SHA=$SHA
 
       - name: Inspect the built APK
         run: |
